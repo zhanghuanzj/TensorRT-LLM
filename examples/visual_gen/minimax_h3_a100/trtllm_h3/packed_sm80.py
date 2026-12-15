@@ -96,8 +96,8 @@ class PackedAttention:
         self.unused = torch.empty(1, device=device, dtype=torch.int32)
 
     def __call__(self, q, k, v, plan):
-        from sglang_h3.sm80 import calls
-        from sglang_h3.sparse_sm80 import _attention_kernel
+        from trtllm_h3.sm80 import calls
+        from trtllm_h3.sparse_sm80 import _attention_kernel
 
         if (
             q.ndim != 3

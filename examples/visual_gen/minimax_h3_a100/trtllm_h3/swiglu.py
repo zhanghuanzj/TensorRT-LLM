@@ -18,7 +18,8 @@
 import functools
 
 import torch
-from sglang_h3.sm80 import INT, KERNELS, PTR, build, calls
+
+from trtllm_h3.sm80 import INT, KERNELS, PTR, build, calls
 
 
 @functools.cache
@@ -58,7 +59,7 @@ def quantize_swiglu(x, *, return_hidden=False):
 
 
 def fc2(x, layer, *, tuned=False, return_hidden=False):
-    from sglang_h3.sm80 import dequant_mm
+    from trtllm_h3.sm80 import dequant_mm
 
     w, scale = layer.weight, layer.weight_scale
     if (

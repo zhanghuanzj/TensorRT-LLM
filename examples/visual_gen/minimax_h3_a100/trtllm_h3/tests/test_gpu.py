@@ -57,6 +57,28 @@ class TestKernels(unittest.TestCase):
         self.assertEqual(parked.park(2)["restored_projections"], 1)
 
     @torch.inference_mode()
+    def test_visualgen_v2_attention(self):
+        from trtllm_h3 import blocks
+        from trtllm_h3.packed_sm80 import PackedAttention
+
+        # Run the actual V2 layout conversion and backend call without model weights.
+        n, padded = 1031, 1088
+        q, k, v = torch.randn(1, padded, 3, 7168, device="cuda", dtype=torch.bfloat16).unbind(2)
+        kernel = PackedAttention(n, q.device)
+        ctx = SimpleNamespace(
+            bounds=(0, n, padded), packed=kernel, plan=None, sparse=False, counts=Counter()
+        )
+        layer = SimpleNamespace(
+            local_num_attention_heads=56, head_dim=128, attn=blocks.PackedSage()
+        )
+        with patch.object(blocks, "_REQUEST", ctx):
+            actual = blocks.MiniMaxH3Attention._attn_impl(layer, q, k, v, valid_seq_len=n)
+        expected = kernel(*(x.view(padded, 56, 128) for x in (q, k, v)), plan=None)
+        self.assertTrue(torch.equal(actual, expected.reshape(1, padded, 7168)))
+        self.assertEqual(ctx.counts, Counter(sage_full=1, packed_qkv=1))
+        self.assertFalse(actual[:, n:].count_nonzero().item())
+
+    @torch.inference_mode()
     def test_dispatch(self):
         from trtllm_h3 import blocks
 
@@ -66,13 +88,13 @@ class TestKernels(unittest.TestCase):
             protect_last=1,
             plans={0.25: SimpleNamespace(stats={})},
             budgets=[0.0, 0.25, 0.25, 0.25, 0.25, 0.0],
-            packed=None,
             bounds=(0, 126, 128),
             keep=0.25,
             parked=None,
-            fused_fc2=False,
             light=None,
-            counts=Counter(v2_block=300, v2_qk_rope=300, sage_full=100, sage_sparse=200),
+            counts=Counter(
+                packed_qkv=300, v2_block=300, v2_qk_rope=300, sage_full=100, sage_sparse=200
+            ),
         )
         with patch.object(blocks, "_REQUEST", ctx):
             self.assertEqual(blocks.audit(6)["keep"], 0.25)
@@ -101,14 +123,14 @@ class TestKernels(unittest.TestCase):
 
     @torch.inference_mode()
     def test_swiglu(self):
-        from sglang.kernels.ops.activation.activation import silu_and_mul_with_activation_rounding
-        from sglang_h3.sm80 import quantize
+        from trtllm_h3.sm80 import quantize
         from trtllm_h3.swiglu import quantize_swiglu
 
         torch.manual_seed(23)
         x = torch.randn(127, 28672, device="cuda", dtype=torch.bfloat16)
         x[0].zero_()
-        hidden = silu_and_mul_with_activation_rounding(x)
+        gate, up = x.chunk(2, dim=-1)
+        hidden = torch.nn.functional.silu(gate.float()).bfloat16() * up
         before = quantize(hidden)
         dual = quantize_swiglu(x, return_hidden=True)
         for a, b in zip((*before, hidden), dual, strict=True):

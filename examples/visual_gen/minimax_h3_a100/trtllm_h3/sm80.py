@@ -35,7 +35,7 @@ INT = ctypes.c_int
 
 def build(name, source, flags=()):
     """Compile locally, with atomic publication for concurrent cold starts."""
-    cache = Path(os.environ["SGLANG_CACHE_DIR"]) / "h3-sm80"
+    cache = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache")) / "trtllm_h3"
     cache.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(source + repr(flags).encode()).hexdigest()[:20]
     target = cache / f"{name}-{digest}.so"

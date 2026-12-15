@@ -22,8 +22,9 @@ import math
 import torch
 import triton
 import triton.language as tl
-from sglang_h3.sm80 import INT, PTR, build
-from sglang_h3.sparse_sm80 import VideoBlocks, attention_source
+
+from trtllm_h3.sm80 import INT, PTR, build
+from trtllm_h3.sparse_sm80 import VideoBlocks, attention_source
 
 
 @functools.cache

@@ -19,14 +19,11 @@ The host handles ordered media, the two token-refiner layers, the two clocks
 and AV codecs. All fifty joint video/audio blocks dispatch through V2.
 """
 
-import json
-import os
 from collections import Counter
 
 import torch
 import triton
 import triton.language as tl
-from sglang_h3.sparse_sm80 import VideoBlocks
 from torch import nn
 
 import tensorrt_llm
@@ -40,6 +37,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tra
     h3_norm_mod,
 )
 from trtllm_h3 import required_trtllm_version
+from trtllm_h3.sparse_sm80 import VideoBlocks
 
 _REQUEST = None
 
@@ -101,13 +99,14 @@ def residual_(x, ff, table, ids):
 
 
 class Request:
-    def __init__(self, branch):
-        self.keep = float(os.environ["H3_TRT_KEEP"])
-        self.protect_first = int(os.environ["H3_TRT_FIRST"])
-        self.protect_last = int(os.environ["H3_TRT_LAST"])
-        self.steps = int(os.environ["H3_TRT_STEPS"])
-        self.fused_fc2 = os.environ.get("H3_TRT_FC2") == "1"
-        self.banded = os.environ.get("H3_TRT_BANDED") == "1"
+    def __init__(self, branch, steps, keep, first, last, ramp, visual_tiles, banded, fixed_gemm):
+        from trtllm_h3.schedule import budgets
+
+        self.budgets = budgets(steps, keep, first, last, ramp)
+        self.keep, self.steps = keep, steps
+        self.protect_first, self.protect_last = first, last
+        self.banded = banded
+        self.fixed_gemm = fixed_gemm
         self.light = None
         self.parked = None
         self.counts = Counter()
@@ -115,30 +114,12 @@ class Request:
         self.step = -1
         packed = branch.static_kwargs["packed_seq_params"]
         self.n = int(packed["max_seqlen_q"])
-        if os.getenv("H3_CAPTURE_MODALITIES"):
-            with open(os.environ["H3_CAPTURE_MODALITIES"], "xb") as f:
-                torch.save(
-                    dict(
-                        n=self.n,
-                        visual=branch.img_pos_dev.cpu(),
-                        target=branch.img_target_seq_idx.cpu(),
-                        audio=branch.audio_pos_dev.cpu(),
-                    ),
-                    f,
-                )
         self.bounds = (0, self.n, int(branch.seq_len))
         if tuple(packed["cu_seqlens_q_host"]) != self.bounds or not 0 < self.n <= branch.seq_len:
             raise ValueError("Expected one packed H3 sequence with trailing padding")
-        from trtllm_h3.schedule import budgets
-
-        self.budgets = (
-            json.loads(os.environ["H3_TRT_BUDGETS"])
-            if "H3_TRT_BUDGETS" in os.environ
-            else budgets(self.steps, self.keep, self.protect_first, self.protect_last)
-        )
         device = branch.x_buffer.device
         rates = sorted(set(self.budgets) - {0.0})
-        if os.getenv("H3_TRT_VISUAL_TILES") == "1":
+        if visual_tiles and rates:
             from trtllm_h3.compensated import VisualPlan, tile_order
 
             order = tile_order(branch.img_target_seq_idx, self.n, self.bounds[-1], 2)
@@ -150,13 +131,9 @@ class Request:
                 f: VideoBlocks(self.n, branch.img_target_seq_idx, device, f) for f in rates
             }
         self.plan = None
-        self.packed = None
-        self.fixed_gemm = False
-        if os.environ.get("H3_TRT_PACKED") == "1":
-            from trtllm_h3.packed_sm80 import PackedAttention
+        from trtllm_h3.packed_sm80 import PackedAttention
 
-            self.fixed_gemm = os.getenv("H3_TRT_AUTO_GEMM") != "1"
-            self.packed = PackedAttention(self.n, branch.x_buffer.device)
+        self.packed = PackedAttention(self.n, device)
 
     def start_step(self, cache):
         self.step += 1
@@ -164,7 +141,7 @@ class Request:
             raise RuntimeError("Unexpected extra DiT evaluation")
         if self.rope is None:
             table, positions = cache
-            # SGLang stores cos|sin halves. V2 needs two split-half tables.
+            # Convert the packed cos|sin cache to V2 split-half tables.
             if table.ndim != 2 or table.shape[-1] != 96 or positions.numel() != self.bounds[-1]:
                 raise ValueError(f"Bad rotary layout {table.shape}, {positions.shape}")
             cos, sin = table.index_select(0, positions.reshape(-1).long()).chunk(2, -1)
@@ -176,7 +153,7 @@ class Request:
 def input_projection(rows, layer):
     """Use the tuned GEMM only on the measured H3 layouts."""
     if _REQUEST.banded:
-        from trtllm_h3.counters.bands import project
+        from trtllm_h3.bands import project
 
         result = project(
             rows, layer.weight, layer.weight_scale, layer.bias, layer.quant_method.group_size
@@ -202,7 +179,7 @@ class ConvRotLinear(nn.Module):
                 return self.layer._lightx(rows, y).view(*x.shape[:-1], -1)
             return input_projection(rows, self.layer).view(*x.shape[:-1], -1)
         if _REQUEST.fixed_gemm and x.size(-1) == 7168:
-            from sglang_h3.sm80 import try_linear
+            from trtllm_h3.sm80 import try_linear
 
             y = try_linear(
                 rows,
@@ -221,34 +198,13 @@ class PackedSage(nn.Module):
     heads_first = False
 
     def forward(self, q, k, v, **kwargs):
-        from sageattention import sageattn
-
         ctx = _REQUEST
         if q.shape != (1, ctx.bounds[-1], 56, 128) or q.shape != k.shape or k.shape != v.shape:
             raise ValueError(f"Unsupported QKV layout {q.shape}")
-        if ctx.packed is not None:
-            out = ctx.packed(q[0], k[0], v[0], ctx.plan)
-            ctx.counts["sage_sparse" if ctx.sparse else "sage_full"] += 1
-            ctx.counts["packed_qkv"] += 1
-            return out.unsqueeze(0)
-        if ctx.sparse:
-            out = ctx.plan.attend(q[0], k[0], v[0], 128**-0.5)
-            ctx.counts["sage_sparse"] += 1
-            return out.unsqueeze(0)
-        live = ctx.n
-        out = sageattn(
-            q[:, :live],
-            k[:, :live],
-            v[:, :live],
-            tensor_layout="NHD",
-            is_causal=False,
-            sm_scale=128**-0.5,
-            return_lse=False,
-        )
-        ctx.counts["sage_full"] += 1
-        if live == q.size(1):
-            return out
-        return torch.nn.functional.pad(out, (0, 0, 0, 0, 0, q.size(1) - live))
+        out = ctx.packed(q[0], k[0], v[0], ctx.plan)
+        ctx.counts["sage_sparse" if ctx.sparse else "sage_full"] += 1
+        ctx.counts["packed_qkv"] += 1
+        return out.unsqueeze(0)
 
 
 class Attention(MiniMaxH3Attention):
@@ -303,7 +259,7 @@ class JointBlock(MiniMaxH3TransformerBlock):
     ):
         # temb has already received SiLU in the host. Project exactly once.
         chunks = self.adaln_proj(temb)
-        table = packed_table(chunks) if _REQUEST.fused_fc2 else torch.cat(chunks, dim=-1)
+        table = packed_table(chunks)
         h = h3_norm_mod(
             hidden_states, self.norm1.weight, table, adaln_indices, self.norm1.eps, 1, 0
         )
@@ -311,19 +267,16 @@ class JointBlock(MiniMaxH3TransformerBlock):
         x, h = h3_gate_res_norm_mod(
             hidden_states, a, self.norm2.weight, table, adaln_indices, self.norm2.eps, 2, 4, 3
         )
-        if _REQUEST.fused_fc2:
-            from trtllm_h3.swiglu import fc2
+        from trtllm_h3.swiglu import fc2
 
-            up = input_projection(h.flatten(0, 1), self.ff.fc1)
-            if _REQUEST.light is not None:
-                ff, hidden = fc2(up, self.ff.fc2, tuned=_REQUEST.fixed_gemm, return_hidden=True)
-                ff = self.ff.fc2._lightx(hidden, ff)
-                del hidden
-            else:
-                ff = fc2(up, self.ff.fc2, tuned=_REQUEST.fixed_gemm)
-            del up
+        up = input_projection(h.flatten(0, 1), self.ff.fc1)
+        if _REQUEST.light is not None:
+            ff, hidden = fc2(up, self.ff.fc2, tuned=_REQUEST.fixed_gemm, return_hidden=True)
+            ff = self.ff.fc2._lightx(hidden, ff)
+            del hidden
         else:
-            ff = self.ff(h.flatten(0, 1))
+            ff = fc2(up, self.ff.fc2, tuned=_REQUEST.fixed_gemm)
+        del up
         out = residual_(x, ff, table, adaln_indices)
         _REQUEST.counts["v2_block"] += 1
         return out
@@ -367,7 +320,21 @@ class JointBlock(MiniMaxH3TransformerBlock):
         return result[0]
 
 
-def install(model, branch):
+def install(
+    model,
+    branch,
+    *,
+    steps,
+    keep=0.0,
+    first=0,
+    last=0,
+    ramp=(),
+    visual_tiles=False,
+    banded=False,
+    fixed_gemm=False,
+    park_adaln=False,
+):
+    """Bind V2 to one loaded ConvRot trunk. Call once per serial request."""
     global _REQUEST
     if (
         len(model.blocks) != 50
@@ -375,44 +342,19 @@ def install(model, branch):
         or tensorrt_llm.__version__ != required_trtllm_version()
     ):
         raise RuntimeError("Only the pinned SM80 TensorRT-LLM H3 path is supported")
-    _REQUEST = Request(branch)
-    if os.getenv("H3_TRT_LIGHTX"):
-        _REQUEST.light = model._lightx_counts
-    if os.environ.get("H3_TRT_PARK") == "1":
+    _REQUEST = Request(branch, steps, keep, first, last, ramp, visual_tiles, banded, fixed_gemm)
+    _REQUEST.light = getattr(model, "_lightx_counts", None)
+    if _REQUEST.light is not None:
+        _REQUEST.light.clear()
+    if park_adaln:
         from trtllm_h3.compact import ParkedAdaLN
 
         if not hasattr(model, "_h3_parked"):
             model._h3_parked = ParkedAdaLN(model._h3_exact_adaln_cache)
         _REQUEST.parked = model._h3_parked
     if not getattr(model, "_v2_sm80_ready", False):
-        if os.getenv("H3_CAPTURE_REPLAY"):
-            from trtllm_h3.counters import capture
-
-            capture.install(model, os.environ["H3_CAPTURE_REPLAY"])
-        if os.getenv("H3_GEMM_PROBE"):
-            from trtllm_h3 import projection_probe
-
-            projection_probe.install(os.environ["H3_GEMM_PROBE"])
-        if os.getenv("H3_TRT_PREVIEW_GRID") == "1":
-            from trtllm_h3 import preview
-
-            preview.install()
-        if os.environ.get("H3_VAE_PROBE"):
-            from trtllm_h3 import vae_probe
-
-            vae_probe.install(
-                os.environ["H3_VAE_PROBE"], spatial=os.getenv("H3_VAE_SPATIAL") == "1"
-            )
-        trace = os.environ.get("H3_NSIGHT_NVTX") == "1"
-        if trace:
-            from trtllm_h3.nsight import ranges
-
-            ranges.install()
         for index, block in enumerate(model.blocks):
-            joint = JointBlock(block, index)
-            if trace:
-                ranges.bind(joint)
-            block.forward = joint.run
+            block.forward = JointBlock(block, index).run
         model._v2_sm80_ready = True
 
 
@@ -424,7 +366,7 @@ def audit(steps):
         steps != ctx.steps
         or hits["v2_block"] != hits["v2_qk_rope"]
         or hits["v2_block"] != 50 * steps
-        or hits["packed_qkv"] != 50 * steps * (ctx.packed is not None)
+        or hits["packed_qkv"] != 50 * steps
         or hits["sage_sparse"] != sparse
         or hits["sage_full"] != 50 * steps - sparse
     ):
@@ -439,7 +381,7 @@ def audit(steps):
         counts=dict(hits),
         bounds=ctx.bounds,
         parked_adaln=parked,
-        fused_fc2=ctx.fused_fc2,
+        fused_fc2=True,
         plan=ctx.plans[ctx.keep].stats if ctx.keep in ctx.plans else None,
         budgets=ctx.budgets,
         plans={str(f): p.stats for f, p in ctx.plans.items()},

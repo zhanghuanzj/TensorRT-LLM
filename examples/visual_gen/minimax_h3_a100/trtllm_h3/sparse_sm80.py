@@ -13,26 +13,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Opt-in block sparse attention for the pinned FL2VA Turbo and Ref2VA models on A100."""
+"""SM80 block sparse attention for MiniMax-H3 VisualGen V2."""
 
 import ctypes
 import functools
 import hashlib
-import sys
+import os
 from pathlib import Path
 
 import torch
 
-from sglang_h3.build_sage import REVISION
-from sglang_h3.sm80 import INT, KERNELS, PTR, build, calls
+from trtllm_h3.sm80 import INT, KERNELS, PTR, build, calls
 
 
 def attention_source():
-    """Return the pinned SM80 sparse source for both inference and offline tuning."""
-    root = Path(sys.prefix).resolve().parent / "sage-source"
-    if (root / ".source-revision").read_text().strip() != REVISION:
-        raise RuntimeError("Run build_sage.py for the pinned SageAttention source")
-    src = root / "csrc/qattn"
+    """Specialize the SM80 SageAttention kernel for packed H3 sequences."""
+    src = Path(os.environ["SAGEATTENTION_SOURCE"]) / "csrc/qattn"
     code = (src / "qk_int_sv_f16_cuda_sm80.cu").read_bytes()
     if (
         hashlib.sha256(code).hexdigest()
@@ -42,7 +38,13 @@ def attention_source():
     # Compile just one template instantiation. Avoid importing the Torch C++
     # API (only used in the general-purpose host dispatch, which we replace).
     code = code.decode().split("// tensor_layout 0 for")[0]
-    code = code.replace('#include "attn_utils.cuh"', (src / "attn_utils.cuh").read_text())
+    header = (src / "attn_utils.cuh").read_bytes()
+    if (
+        hashlib.sha256(header).hexdigest()
+        != "9317f7e56cfab0d293eebc9b5253b2d3897ed0478df7f40c90182c830362e4d8"
+    ):
+        raise RuntimeError("Unexpected SageAttention SM80 header")
+    code = code.replace('#include "attn_utils.cuh"', header.decode())
     for header in ("../utils.cuh", "../dispatch_utils.h", "torch/extension.h"):
         code = code.replace(f'#include "{header}"', "").replace(f"#include <{header}>", "")
     code = code.replace(

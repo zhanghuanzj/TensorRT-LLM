@@ -51,8 +51,8 @@ class TestPacked(unittest.TestCase):
     @torch.inference_mode()
     def test_tail_and_interleaving(self):
         from sageattention import sageattn
-        from sglang_h3.sparse_sm80 import VideoBlocks
         from trtllm_h3.packed_sm80 import PackedAttention, prepare
+        from trtllm_h3.sparse_sm80 import VideoBlocks
 
         torch.manual_seed(312)
         for n in (1024, 1025, 1071, 1087, 1150):

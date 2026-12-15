@@ -18,10 +18,10 @@
 import functools
 import hashlib
 import os
-import sys
+import sysconfig
 from pathlib import Path
 
-from sglang_h3.sm80 import INT, PTR, build
+from trtllm_h3.sm80 import INT, PTR, build
 
 
 def checked(p, sha):
@@ -33,8 +33,8 @@ def checked(p, sha):
 
 @functools.cache
 def load():
-    source = Path(os.environ["H3_SG_SOURCE"]) / "kitchen-source/comfy_kitchen/backends/cuda/ops"
-    inc = Path(sys.prefix) / "lib/python3.12/site-packages/flashinfer/data/cutlass/include"
+    source = Path(os.environ["COMFY_KITCHEN_SOURCE"]) / "comfy_kitchen/backends/cuda/ops"
+    inc = Path(sysconfig.get_path("purelib")) / "flashinfer/data/cutlass/include"
     common = checked(
         source / "cutlass_gemm_common.cuh",
         "0638cb573c9608761bbc6d157a4d24e1c17a1a5a4bda17fde5c1f573e60af841",
@@ -99,7 +99,8 @@ extern "C" int h3_int8(const int8_t *a, const int8_t *b, const float *xs, const 
 def project(x, w, scale, bias, group_size, *, width=None):
     """Return None for all layouts except the measured single-GPU H3 projections."""
     import torch
-    from sglang_h3.sm80 import calls
+
+    from trtllm_h3.sm80 import calls
 
     if (
         bias is not None

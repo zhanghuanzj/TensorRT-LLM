@@ -15,35 +15,13 @@
 
 """LightX2V residuals on the unmodified H3 Ref2VA checkpoint, after INT8 projection."""
 
-import json
-import os
 from collections import Counter
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
-from trtllm_h3.distill import BASE, REV, SCALE, digest, parameters
-
-
-def get_adapter(steps):
-    base = json.loads((Path(os.environ["H3_SG_SOURCE"]) / "models.json").read_text())["files"][
-        "ref2va"
-    ]
-    name, sha, _ = parameters(Path("."), steps)
-    path = Path(os.environ["H3_TRT_RUNTIME"]) / "ref2va-lightx" / name
-    if base["sha256"] != BASE or not base["verified_full_sha256"] or digest(path) != sha:
-        raise RuntimeError("Unexpected base checkpoint or adapter")
-    return dict(
-        base=BASE,
-        adapter=sha,
-        revision=REV,
-        steps=steps,
-        scale=SCALE,
-        projections=208,
-        mode="bf16_residual",
-        file=name,
-    )
+SCALE = 8 / 128
 
 
 class LowRank:
@@ -81,14 +59,10 @@ def refine(module, args, result):
     return module._lightx(args[0], out), bias
 
 
-def install(model, steps, device):
+def install(model, path: Path, device):
+    """Bind a local BF16 rank-128 adapter once, before the first V2 request."""
     if hasattr(model, "_lightx_counts"):
-        if steps != model._lightx_steps:
-            raise RuntimeError("A new worker is required to change the adapter")
-        model._lightx_counts.clear()
-        return
-    name, _, _ = parameters(Path("."), steps)
-    path = Path(os.environ["H3_TRT_RUNTIME"]) / "ref2va-lightx" / name
+        raise RuntimeError("Only one adapter per model is supported")
     counts = Counter()
     with safe_open(path, framework="pt", device="cpu") as adapter:
         if float(adapter.metadata()["alpha"]) != 8 or len(adapter.keys()) != 624:
@@ -129,4 +103,3 @@ def install(model, steps, device):
     if num != 208:
         raise RuntimeError("Missing LightX2V projections")
     model._lightx_counts = counts
-    model._lightx_steps = steps

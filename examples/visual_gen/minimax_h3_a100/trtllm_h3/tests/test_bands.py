@@ -16,15 +16,10 @@
 import unittest
 
 import torch
-from trtllm_h3.counters.bands import project
-from trtllm_h3.run import PRESETS
+from trtllm_h3.bands import project
 
 
 class TestBands(unittest.TestCase):
-    def test_profiles(self):
-        for steps, old in ((20, "v2_exact20"), (4, "v2_peak4")):
-            self.assertEqual(PRESETS[f"v2_band{steps}"], dict(PRESETS[old], banded=True))
-
     def test_reject(self):
         tiny = torch.zeros(1, 1)
         self.assertIsNone(project(tiny, tiny, tiny, None, 256))
@@ -35,7 +30,7 @@ class TestBands(unittest.TestCase):
     @torch.inference_mode()
     def test_projection(self):
         import comfy_kitchen  # noqa: F401 - register the reference INT8 operator
-        from sglang_h3.sm80 import calls
+        from trtllm_h3.sm80 import calls
 
         torch.manual_seed(1214)
         with torch.cuda.stream(torch.cuda.Stream()):

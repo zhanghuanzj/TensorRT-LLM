@@ -13,14 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-import tempfile
 import unittest
-from pathlib import Path
-from unittest.mock import patch
 
 import torch
-from trtllm_h3.distill import get_weights, group_qkv, parameters, rotate_left
 
 
 class TestMerge(unittest.TestCase):
@@ -43,26 +38,3 @@ class TestMerge(unittest.TestCase):
             self.assertIs(LowRank(a, b, counts, "qkv")(x, base), base)
             torch.testing.assert_close(expected, base)
             self.assertEqual(counts["qkv"], 1)
-
-    def test_grouped_checkpoint(self):
-        tensors = [torch.randn(56 * 128, 2) for _ in range(3)]
-        packed = group_qkv(tensors)
-        for part, expected in enumerate(tensors):
-            self.assertTrue(
-                torch.equal(packed.view(56, 3, 128, 2)[:, part].reshape(-1, 2), expected)
-            )
-        with self.assertRaises(ValueError):
-            group_qkv([x[:-1] for x in tensors])
-
-    def test_basis_change(self):
-        torch.manual_seed(37)
-        a, b, x = torch.randn(32, 512), torch.randn(72, 32), torch.randn(8, 512)
-        reference = x @ (b @ a).T
-        candidate = rotate_left(x) @ (b @ rotate_left(a)).T
-        torch.testing.assert_close(candidate, reference, rtol=1e-4, atol=1e-3)
-
-    def test_missing_and_separate_weights(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"H3_TRT_RUNTIME": tmp}):
-            paths = [parameters(Path(tmp), n)[2] for n in (4, 8)]
-            self.assertNotEqual(*paths)
-            self.assertRaises(FileNotFoundError, get_weights, 8)

@@ -16,9 +16,9 @@
 import unittest
 
 import torch
-from sglang_h3.sparse_sm80 import VideoBlocks
 from trtllm_h3.compensated import VisualPlan, tile_order
 from trtllm_h3.packed_sm80 import PackedAttention
+from trtllm_h3.sparse_sm80 import VideoBlocks
 
 
 class TestVisualLayout(unittest.TestCase):

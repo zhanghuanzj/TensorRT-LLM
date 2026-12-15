@@ -9,7 +9,7 @@ for feature details.
 |---|---|
 | [`quickstart_example.py`](quickstart_example.py) | Minimal VisualGen API example |
 | [`models/`](models/) | Per-model example scripts |
-| [`minimax_h3_a100/`](minimax_h3_a100/) | Single-A100 MiniMax-H3 Ref2VA example with an INT8 SGLang worker and VisualGen V2 blocks |
+| [`minimax_h3_a100/`](minimax_h3_a100/) | MiniMax-H3 VisualGen V2 block adapter and SM80 attention and INT8 projection kernels for A100 |
 | [`configs/`](configs/) | Shared `VisualGenArgs` YAMLs (used by `--visual_gen_args` and `trtllm-serve`) |
 | [`serve/`](serve/) | `trtllm-serve` usage, benchmarking, and clients |
 
